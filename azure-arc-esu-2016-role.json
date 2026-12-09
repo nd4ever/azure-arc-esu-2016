@@ -1,0 +1,19 @@
+{
+  "Name": "Azure Arc ESU 2016 Operator",
+  "IsCustom": true,
+  "Description": "Create, activate, link, and delete Windows Server 2016 Azure Arc ESU licenses.",
+  "Actions": [
+    "Microsoft.HybridCompute/machines/read",
+    "Microsoft.HybridCompute/licenses/read",
+    "Microsoft.HybridCompute/licenses/write",
+    "Microsoft.HybridCompute/licenses/delete",
+    "Microsoft.HybridCompute/machines/licenseProfiles/read",
+    "Microsoft.HybridCompute/machines/licenseProfiles/write"
+  ],
+  "NotActions": [],
+  "DataActions": [],
+  "NotDataActions": [],
+  "AssignableScopes": [
+    "/subscriptions/<subscription-id>"
+  ]
+}

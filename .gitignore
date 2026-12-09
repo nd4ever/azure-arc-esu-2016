@@ -1,0 +1,7 @@
+*.log
+*.pfx
+*.pem
+.env
+.env.*
+2016machines.txt
+secrets/
