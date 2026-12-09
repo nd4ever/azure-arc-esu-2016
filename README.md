@@ -1,7 +1,6 @@
 ---
 title: Azure Arc Windows Server 2016 ESU Automation
-description: Create, activate, link, and delete Windows Server 2016 Extended Security Update licenses for Azure Arc-enabled servers
-author: nd4ever
+description: Automate Windows Server 2016 Extended Security Update licenses for Azure Arc-enabled servers with interactive user or service principal authentication
 ms.date: 2026-12-09
 ms.topic: how-to
 keywords:
@@ -9,37 +8,43 @@ keywords:
   - extended security updates
   - windows server 2016
   - powershell
+  - azure rbac
 ---
 
 ## Azure Arc Windows Server 2016 ESU automation
 
-Use these PowerShell scripts to manage Windows Server 2016 Extended Security
-Update (ESU) licenses for Azure Arc-enabled servers in Azure.
+These PowerShell scripts create, activate, assign, and delete Windows Server
+2016 Extended Security Update (ESU) licenses for Azure Arc-enabled servers.
+They use Azure Resource Manager directly and support either an interactive
+Microsoft Entra user sign-in or a service principal.
 
 > [!WARNING]
-> Activating an ESU license authorizes paid ESU coverage. Review the selected
-> machines and billing implications before running without `-WhatIf`.
+> Activating an ESU license authorizes paid ESU coverage. Review the target
+> subscription, resource group, machine list, Azure region, and core count
+> before running without `-WhatIf`.
 
-## Scripts
+## Solution flow
 
-| Script | Purpose |
-|--------|---------|
-| `esu_create_2016.ps1` | Create deactivated ESU licenses for the machines in a text file |
-| `esu_activate_and_link_2016.ps1` | Activate each license and link it to its matching Arc machine |
-| `esu_delete_2016.ps1` | Delete one Windows Server 2016 ESU license after validation |
+1. `esu_create_2016.ps1` validates each Arc machine and creates a deactivated
+   `<machine-name>-ESU2016` license.
+1. `esu_activate_and_link_2016.ps1` validates the Windows Server 2016 operating
+   system, activates the matching license, and assigns it to the machine's
+   `licenseProfiles/default` resource.
+1. `esu_delete_2016.ps1` validates the license target and deletes one license.
+   Any linked assignment must be removed before deletion.
+
+The scripts use the Azure Resource Manager API version `2026-09-01` and do not
+contain tenant, subscription, resource group, machine, or credential values.
 
 ## Prerequisites
 
 * PowerShell 7
-* The `Az.Accounts` module
+* `Az.Accounts`
 * Azure Arc-enabled servers running Windows Server 2016
-* A Microsoft Entra service principal with the required permissions
-* Eligible Software Assurance, an eligible server subscription, or SPLA
-* Connected Machine agent 1.62 or newer for license linking
-
-The service principal needs permissions to read the Arc machines and manage
-their ESU licenses and license profiles. An example custom role definition is
-provided in `azure-arc-esu-2016-role.json`.
+* Connected Machine agent 1.62 or newer
+* An eligible ESU entitlement, such as Software Assurance, an eligible server
+  subscription, or SPLA
+* A user or service principal with the required Azure RBAC permissions
 
 Install `Az.Accounts` if needed:
 
@@ -47,92 +52,216 @@ Install `Az.Accounts` if needed:
 Install-Module Az.Accounts -Scope CurrentUser
 ```
 
+## Azure RBAC
+
+These scripts use Azure control-plane actions only. They require no data
+actions. Assign the permissions at the resource group that contains the Arc
+machines and ESU licenses, or at a narrower scope where supported.
+
+| Script | Required Azure RBAC actions |
+|--------|-----------------------------|
+| `esu_create_2016.ps1` | `Microsoft.HybridCompute/machines/read`, `Microsoft.HybridCompute/licenses/read`, `Microsoft.HybridCompute/licenses/write` |
+| `esu_activate_and_link_2016.ps1` | All create actions, plus `Microsoft.HybridCompute/machines/licenseProfiles/read` and `Microsoft.HybridCompute/machines/licenseProfiles/write` |
+| `esu_delete_2016.ps1` | `Microsoft.HybridCompute/licenses/read` and `Microsoft.HybridCompute/licenses/delete` |
+
+The included
+[`azure-arc-esu-2016-role.json`](azure-arc-esu-2016-role.json) defines the union
+of these runtime permissions.
+
+### Assign the example custom role
+
+Creating or assigning the custom role requires Azure authorization-management
+permissions that are separate from the runtime permissions above. An
+administrator must have the equivalent of:
+
+* `Microsoft.Authorization/roleDefinitions/write` to create the custom role
+* `Microsoft.Authorization/roleAssignments/write` to assign it
+
+Use a privileged role assignment workflow approved by your organization.
+Replace the subscription placeholder in the example role definition before
+creating it:
+
+```powershell
+$RoleDefinitionPath = '.\azure-arc-esu-2016-role.json'
+$RoleDefinition = Get-Content $RoleDefinitionPath -Raw |
+  ConvertFrom-Json
+$RoleDefinition.AssignableScopes = @(
+  '/subscriptions/<subscription-id>'
+)
+$RoleDefinition |
+  ConvertTo-Json -Depth 10 |
+  Set-Content $RoleDefinitionPath
+
+New-AzRoleDefinition -InputFile $RoleDefinitionPath
+```
+
+Then assign `Azure Arc ESU 2016 Operator` to the user or service principal at
+the target resource-group scope. Arc onboarding permissions such as
+`Microsoft.HybridCompute/machines/write` are not required to run these scripts.
+They are only relevant if the same identity also onboards or configures Arc
+machines.
+
+## Choose an authentication mode
+
+All three scripts accept:
+
+```powershell
+-AuthenticationMode ServicePrincipal
+```
+
+or:
+
+```powershell
+-AuthenticationMode User
+```
+
+`ServicePrincipal` is the default for backward compatibility.
+
+### Interactive user sign-in
+
+Use `User` for an attended run. The script calls `Connect-AzAccount`, opens the
+normal Microsoft Entra sign-in flow, and validates that the resulting tenant,
+subscription, and Azure environment match the requested context.
+
+```powershell
+.\esu_create_2016.ps1 `
+  -AuthenticationMode User `
+  -SubscriptionId '<subscription-id>' `
+  -TenantId '<tenant-id>' `
+  -ResourceGroup '<resource-group>' `
+  -Region '<azure-region>'
+```
+
+The signed-in user must hold the runtime permissions listed above. Conditional
+Access, multifactor authentication, and Privileged Identity Management
+requirements apply to this mode.
+
+### Service principal sign-in
+
+Use `ServicePrincipal` for automation or a noninteractive operator workflow.
+Supply a `PSCredential` whose username is the application or client ID and whose
+secure password is the client secret:
+
+```powershell
+$Credential = Get-Credential
+
+.\esu_create_2016.ps1 `
+  -AuthenticationMode ServicePrincipal `
+  -Credential $Credential `
+  -SubscriptionId '<subscription-id>' `
+  -TenantId '<tenant-id>' `
+  -ResourceGroup '<resource-group>' `
+  -Region '<azure-region>'
+```
+
+If `-Credential` is omitted, the script securely prompts for the application
+ID and client secret. Never commit client secrets, access tokens, exported
+credentials, or credential files.
+
+The service principal must exist in the supplied tenant and have the runtime
+role assignment at the required scope.
+
 ## Prepare the machine list
 
-Copy the provided example to `2016machines.txt` and replace the example values
-with one Azure Arc machine resource name per line:
+Copy the sanitized example and replace its values with one Azure Arc machine
+resource name per line:
 
 ```powershell
 Copy-Item .\2016machines.example.txt .\2016machines.txt
 ```
 
-The `2016machines.txt` file is ignored by Git so real machine names are not
-published accidentally.
+The file is ignored by Git. For example:
 
-## Create licenses
+```text
+server2016-01
+server2016-02
+```
 
-Preview the operation:
+Machine names must match the Arc machine resource names, not display labels or
+host names from another inventory system.
+
+## Create deactivated licenses
+
+Run a preview first:
 
 ```powershell
 .\esu_create_2016.ps1 `
+  -AuthenticationMode User `
   -SubscriptionId '<subscription-id>' `
   -TenantId '<tenant-id>' `
   -ResourceGroup '<resource-group>' `
   -Region '<azure-region>' `
+  -MachineListPath '.\2016machines.txt' `
   -LicenseEdition 'Standard' `
   -LicenseCoreType 'vCore' `
   -Processors 8 `
   -WhatIf
 ```
 
-Run the operation after reviewing the preview:
+Use `Datacenter` only when the selected licensing model permits it.
+Virtual-core licenses must use `Standard`. Physical-core licenses require at
+least 16 processors.
 
-```powershell
-.\esu_create_2016.ps1 -SubscriptionId '<subscription-id>'
-```
-
-The script prompts securely for omitted values and the service principal
-client secret.
+After reviewing the preview, remove `-WhatIf`. The script validates that each
+machine exists, runs Windows Server 2016, and is in the selected region before
+creating the deactivated license.
 
 ## Activate and link licenses
 
-Preview activation and linking:
+Preview with user authentication:
 
 ```powershell
 .\esu_activate_and_link_2016.ps1 `
+  -AuthenticationMode User `
   -SubscriptionId '<subscription-id>' `
   -TenantId '<tenant-id>' `
   -ResourceGroup '<resource-group>' `
+  -MachineListPath '.\2016machines.txt' `
   -WhatIf
 ```
 
-Run activation and linking after reviewing the preview:
+After review, remove `-WhatIf`. The script:
 
-```powershell
-.\esu_activate_and_link_2016.ps1 -SubscriptionId '<subscription-id>'
-```
+* Confirms the Arc machine is running Windows Server 2016
+* Confirms the license target is Windows Server 2016
+* Confirms the machine and license use the same Azure region
+* Refuses to replace an existing assignment to a different license
+* Activates the matching license
+* Updates the machine license profile
+* Polls for up to five minutes and verifies the final assignment
 
-The script validates the server operating system, license target, and Azure
-region. If linking fails after activation, the license remains activated.
-Retry linking promptly or deactivate the license to avoid unwanted billing.
+If linking fails after activation, the license remains activated. Resolve the
+link promptly or deactivate the license to avoid unintended charges.
 
 ## Delete a license
 
-Preview deletion:
+Remove the machine assignment first. Then preview deletion:
 
 ```powershell
 .\esu_delete_2016.ps1 `
+  -AuthenticationMode User `
   -SubscriptionId '<subscription-id>' `
+  -TenantId '<tenant-id>' `
+  -ResourceGroup '<resource-group>' `
   -MachineName 'server2016-01' `
   -WhatIf
 ```
 
-Run deletion only after the machine has been unlinked:
+Remove `-WhatIf` to perform the deletion. The script validates that the resource
+is a Windows Server 2016 ESU license. It does not delete the Arc machine or
+its license profile.
 
-```powershell
-.\esu_delete_2016.ps1 `
-  -SubscriptionId '<subscription-id>' `
-  -MachineName 'server2016-01'
-```
+## Authentication and safety notes
 
-## Authentication and safety
-
-The scripts accept an optional `PSCredential` value. If it is omitted, the
-scripts prompt for the service principal application ID and client secret.
-Do not store client secrets in this repository.
-
-The scripts use `-WhatIf` where possible. `-WhatIf` performs validation without
-making Azure API calls.
+* `-WhatIf` performs local input and parameter validation but makes no Azure
+  calls. It cannot verify remote machines, licenses, assignments, or RBAC.
+* Azure operations are scoped to the supplied subscription and resource group.
+* Context validation requires the tenant, subscription, and Azure environment
+  to match the values supplied to the script.
+* Access tokens and client secrets are not written to disk by the scripts.
+* Keep `2016machines.txt` private. It is excluded by `.gitignore`.
+* Review Azure Activity Log and Cost Management after activation as part of your
+  production change process.
 
 ## References
 

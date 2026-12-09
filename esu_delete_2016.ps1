@@ -14,8 +14,11 @@
 .PARAMETER SubscriptionId
     Subscription containing the ESU license.
 .PARAMETER TenantId
-    Microsoft Entra tenant containing the service principal. When omitted, the
-    script prompts for the tenant ID.
+    Microsoft Entra tenant containing the identity. When omitted, the script
+    prompts for the tenant ID.
+.PARAMETER AuthenticationMode
+    Use ServicePrincipal or interactive User authentication. Defaults to
+    ServicePrincipal.
 .PARAMETER ResourceGroup
     Resource group containing the ESU license. When omitted, the script prompts
     for it.
@@ -26,16 +29,18 @@
     Arc machine resource name used when creating the ESU license. When omitted,
     the script prompts for the machine name.
 .PARAMETER Credential
-    Optional service principal credential: application ID as username and client
-    secret as the secure password. When omitted, the script securely prompts for
-    the service principal application ID and client secret.
+    Optional ServicePrincipal credential: application ID as username and client
+    secret as the secure password. When omitted in ServicePrincipal mode, the
+    script securely prompts for both values. Not valid in User mode.
 .EXAMPLE
     .\esu_delete_2016.ps1 -SubscriptionId '<subscription-id>' -MachineName 'server2016' -WhatIf
 .EXAMPLE
     .\esu_delete_2016.ps1 -SubscriptionId '<subscription-id>' -MachineName 'server2016'
+.EXAMPLE
+    .\esu_delete_2016.ps1 -SubscriptionId '<subscription-id>' -MachineName 'server2016' -AuthenticationMode User
 .NOTES
     Install Az.Accounts. Requires Microsoft.HybridCompute/licenses/read and delete.
-    The service principal must exist in the supplied Microsoft Entra tenant.
+    The identity must exist in the supplied Microsoft Entra tenant.
     Unlink any machines from the license before deleting it.
     Deleting an ESU license removes the coverage provided by that license.
     https://learn.microsoft.com/azure/azure-arc/servers/api-extended-security-updates?pivots=windows-server-2016
@@ -48,6 +53,10 @@ param(
 
     [Parameter(Mandatory = $false)]
     [string]$TenantId,
+
+    [Parameter(Mandatory = $false)]
+    [ValidateSet('ServicePrincipal', 'User')]
+    [string]$AuthenticationMode = 'ServicePrincipal',
 
     [Parameter(Mandatory = $false)]
     [string]$ResourceGroup,
@@ -112,23 +121,34 @@ try {
         $LicenseUrl = "${ArmEndpoint}${LicenseResourceId}?api-version=$ApiVersion"
 
         if ($PSCmdlet.ShouldProcess($LicenseResourceId, 'Delete Windows Server 2016 ESU license')) {
-            if (-not $Credential) {
-                $ApplicationId = Read-Host 'Service principal application/client ID'
-                if ([string]::IsNullOrWhiteSpace($ApplicationId)) {
-                    throw 'A service principal application/client ID is required.'
+            if ($AuthenticationMode -eq 'ServicePrincipal') {
+                if (-not $Credential) {
+                    $ApplicationId = Read-Host 'Service principal application/client ID'
+                    if ([string]::IsNullOrWhiteSpace($ApplicationId)) {
+                        throw 'A service principal application/client ID is required.'
+                    }
+
+                    $ClientSecret = Read-Host 'Service principal client secret' -AsSecureString
+                    if ($ClientSecret.Length -eq 0) {
+                        throw 'A service principal client secret is required.'
+                    }
+
+                    $Credential = [PSCredential]::new($ApplicationId.Trim(), $ClientSecret)
                 }
 
-                $ClientSecret = Read-Host 'Service principal client secret' -AsSecureString
-                if ($ClientSecret.Length -eq 0) {
-                    throw 'A service principal client secret is required.'
+                $Context = (Connect-AzAccount -ServicePrincipal -Tenant $TenantId `
+                    -Subscription $SubscriptionId -Credential $Credential `
+                    -Environment $AzureEnvironment -Scope Process).Context
+            }
+            else {
+                if ($Credential) {
+                    throw 'Credential cannot be used with User authentication.'
                 }
-
-                $Credential = [PSCredential]::new($ApplicationId.Trim(), $ClientSecret)
+                $Context = (Connect-AzAccount -Tenant $TenantId `
+                    -Subscription $SubscriptionId -Environment $AzureEnvironment `
+                    -Scope Process).Context
             }
 
-            $Context = (Connect-AzAccount -ServicePrincipal -Tenant $TenantId `
-                -Subscription $SubscriptionId -Credential $Credential `
-                -Environment $AzureEnvironment -Scope Process).Context
             if (-not $Context -or $Context.Tenant.Id -ne $TenantId -or
                 $Context.Subscription.Id -ne $SubscriptionId -or
                 $Context.Environment.Name -ne $AzureEnvironment) {

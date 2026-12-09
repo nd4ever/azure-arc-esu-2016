@@ -13,8 +13,11 @@
 .PARAMETER SubscriptionId
     Subscription containing the Arc machines and ESU licenses.
 .PARAMETER TenantId
-    Microsoft Entra tenant containing the service principal. When omitted, the
-    script prompts for the tenant ID.
+    Microsoft Entra tenant containing the identity. When omitted, the script
+    prompts for the tenant ID.
+.PARAMETER AuthenticationMode
+    Use ServicePrincipal or interactive User authentication. Defaults to
+    ServicePrincipal.
 .PARAMETER ResourceGroup
     Resource group containing the Arc machines and ESU licenses. When omitted,
     the script prompts for it.
@@ -34,18 +37,20 @@
 .PARAMETER Processors
     Licensed core count per machine: at least 8 virtual or 16 physical cores.
 .PARAMETER Credential
-    Optional service principal credential: application ID as username and client
-    secret as the secure password. When omitted, the script securely prompts for
-    the service principal application ID and client secret.
+    Optional ServicePrincipal credential: application ID as username and client
+    secret as the secure password. When omitted in ServicePrincipal mode, the
+    script securely prompts for both values. Not valid in User mode.
 .EXAMPLE
     .\esu_create_2016.ps1 -SubscriptionId '<subscription-id>' -WhatIf
 .EXAMPLE
     .\esu_create_2016.ps1 -SubscriptionId '<subscription-id>'
+.EXAMPLE
+    .\esu_create_2016.ps1 -SubscriptionId '<subscription-id>' -AuthenticationMode User
 .NOTES
     The input file contains one Arc machine resource name per line.
     Install Az.Accounts. Requires Microsoft.HybridCompute/machines/read and
     Microsoft.HybridCompute/licenses/read and write.
-    The service principal must exist in the supplied Microsoft Entra tenant.
+    The identity must exist in the supplied Microsoft Entra tenant.
     Software Assurance, an eligible server subscription, or SPLA is required.
     Licenses remain deactivated until esu_activate_and_link_2016.ps1 is run.
     Windows Server 2016 ESU billing begins January 13, 2027.
@@ -60,6 +65,10 @@ param(
 
     [Parameter(Mandatory = $false)]
     [string]$TenantId,
+
+    [Parameter(Mandatory = $false)]
+    [ValidateSet('ServicePrincipal', 'User')]
+    [string]$AuthenticationMode = 'ServicePrincipal',
 
     [Parameter(Mandatory = $false)]
     [string]$ResourceGroup,
@@ -80,7 +89,7 @@ param(
     [string]$LicenseCoreType,
 
     [Parameter(Mandatory = $false)]
-    [Nullable[int]]$Processors,
+    [int]$Processors,
 
     [Parameter(Mandatory = $false)]
     [PSCredential]$Credential
@@ -182,7 +191,7 @@ try {
             throw "License core type '$LicenseCoreType' must be vCore or pCore."
         }
 
-        if (-not $Processors.HasValue) {
+        if ($Processors -eq 0) {
             $DefaultProcessors = if ($LicenseCoreType -eq 'pCore') { 16 } else { 8 }
             $PromptedProcessors = Read-Host "Licensed core count [$DefaultProcessors]"
             $Processors = if ([string]::IsNullOrWhiteSpace($PromptedProcessors)) {
@@ -196,10 +205,10 @@ try {
                 $ParsedProcessors
             }
         }
-        if ($Processors.Value -lt 8 -or $Processors.Value -gt 10000) {
+        if ($Processors -lt 8 -or $Processors -gt 10000) {
             throw 'Licensed core count must be between 8 and 10000.'
         }
-        if ($LicenseCoreType -eq 'pCore' -and $Processors.Value -lt 16) {
+        if ($LicenseCoreType -eq 'pCore' -and $Processors -lt 16) {
             throw 'Physical-core ESU licenses require at least 16 cores.'
         }
         if ($LicenseCoreType -eq 'vCore' -and $LicenseEdition -ne 'Standard') {
@@ -208,23 +217,34 @@ try {
 
         $ApiVersion = '2026-09-01'
         if (-not $WhatIfPreference) {
-            if (-not $Credential) {
-                $ApplicationId = Read-Host 'Service principal application/client ID'
-                if ([string]::IsNullOrWhiteSpace($ApplicationId)) {
-                    throw 'A service principal application/client ID is required.'
+            if ($AuthenticationMode -eq 'ServicePrincipal') {
+                if (-not $Credential) {
+                    $ApplicationId = Read-Host 'Service principal application/client ID'
+                    if ([string]::IsNullOrWhiteSpace($ApplicationId)) {
+                        throw 'A service principal application/client ID is required.'
+                    }
+
+                    $ClientSecret = Read-Host 'Service principal client secret' -AsSecureString
+                    if ($ClientSecret.Length -eq 0) {
+                        throw 'A service principal client secret is required.'
+                    }
+
+                    $Credential = [PSCredential]::new($ApplicationId.Trim(), $ClientSecret)
                 }
 
-                $ClientSecret = Read-Host 'Service principal client secret' -AsSecureString
-                if ($ClientSecret.Length -eq 0) {
-                    throw 'A service principal client secret is required.'
+                $Context = (Connect-AzAccount -ServicePrincipal -Tenant $TenantId `
+                    -Subscription $SubscriptionId -Credential $Credential `
+                    -Environment $AzureEnvironment -Scope Process).Context
+            }
+            else {
+                if ($Credential) {
+                    throw 'Credential cannot be used with User authentication.'
                 }
-
-                $Credential = [PSCredential]::new($ApplicationId.Trim(), $ClientSecret)
+                $Context = (Connect-AzAccount -Tenant $TenantId `
+                    -Subscription $SubscriptionId -Environment $AzureEnvironment `
+                    -Scope Process).Context
             }
 
-            $Context = (Connect-AzAccount -ServicePrincipal -Tenant $TenantId `
-                -Subscription $SubscriptionId -Credential $Credential `
-                -Environment $AzureEnvironment -Scope Process).Context
             if (-not $Context -or $Context.Tenant.Id -ne $TenantId -or
                 $Context.Subscription.Id -ne $SubscriptionId -or
                 $Context.Environment.Name -ne $AzureEnvironment) {
@@ -256,6 +276,18 @@ try {
                 if ($Machine.location -ne $Region) {
                     throw "Arc machine '$MachineName' is in '$($Machine.location)', not the selected region '$Region'."
                 }
+                $MachineOperatingSystem = @(
+                    $Machine.properties.osName
+                    $Machine.properties.osSku
+                    $Machine.properties.osVersion
+                ) -join ' '
+                if (-not (
+                    $MachineOperatingSystem -match 'Windows Server\s+2016' -or
+                    ($Machine.properties.osName -match '\bServer\b' -and
+                        $Machine.properties.osVersion -match '^10\.0\.14393(?:\.|$)')
+                )) {
+                    throw "Arc machine '$MachineName' must be running Windows Server 2016. Reported OS: '$($MachineOperatingSystem.Trim())'."
+                }
 
                 $ExistingLicense = Invoke-WebRequest -Uri $LicenseUrl -Method Get `
                     -Authentication Bearer -Token $AccessToken.Token -SkipHttpErrorCheck
@@ -276,7 +308,7 @@ try {
                             target = 'Windows Server 2016'
                             edition = $LicenseEdition
                             type = $LicenseCoreType
-                            processors = $Processors.Value
+                            processors = $Processors
                         }
                     }
                 }

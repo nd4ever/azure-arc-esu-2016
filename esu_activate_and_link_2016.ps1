@@ -14,8 +14,11 @@
 .PARAMETER SubscriptionId
     Subscription containing the Arc machines and ESU licenses.
 .PARAMETER TenantId
-    Microsoft Entra tenant containing the service principal. When omitted, the
-    script prompts for the tenant ID.
+    Microsoft Entra tenant containing the identity. When omitted, the script
+    prompts for the tenant ID.
+.PARAMETER AuthenticationMode
+    Use ServicePrincipal or interactive User authentication. Defaults to
+    ServicePrincipal.
 .PARAMETER ResourceGroup
     Resource group containing the Arc machines and ESU licenses. When omitted,
     the script prompts for it.
@@ -26,20 +29,22 @@
     Text file with one Windows Server 2016 Arc resource name per line. When
     omitted, the script prompts for the path.
 .PARAMETER Credential
-    Optional service principal credential: application ID as username and client
-    secret as the secure password. When omitted, the script securely prompts for
-    the service principal application ID and client secret.
+    Optional ServicePrincipal credential: application ID as username and client
+    secret as the secure password. When omitted in ServicePrincipal mode, the
+    script securely prompts for both values. Not valid in User mode.
 .EXAMPLE
     .\esu_activate_and_link_2016.ps1 -SubscriptionId '<subscription-id>' -WhatIf
 .EXAMPLE
     .\esu_activate_and_link_2016.ps1 -SubscriptionId '<subscription-id>'
+.EXAMPLE
+    .\esu_activate_and_link_2016.ps1 -SubscriptionId '<subscription-id>' -AuthenticationMode User
 .NOTES
     Use the same server list text file and resource group as esu_create_2016.ps1.
     Install Az.Accounts and Az.ConnectedMachine.
     Requires Microsoft.HybridCompute/licenses/read and write,
     Microsoft.HybridCompute/machines/read, and
     Microsoft.HybridCompute/machines/licenseProfiles/read and write.
-    The service principal must exist in the supplied Microsoft Entra tenant.
+    The identity must exist in the supplied Microsoft Entra tenant.
     Machines require Connected Machine agent 1.62 or newer.
     Activation authorizes paid ESU coverage; billing begins January 13, 2027.
     If linking fails after activation, the license remains activated. Retry
@@ -55,6 +60,10 @@ param(
 
     [Parameter(Mandatory = $false)]
     [string]$TenantId,
+
+    [Parameter(Mandatory = $false)]
+    [ValidateSet('ServicePrincipal', 'User')]
+    [string]$AuthenticationMode = 'ServicePrincipal',
 
     [Parameter(Mandatory = $false)]
     [string]$ResourceGroup,
@@ -133,23 +142,34 @@ try {
 
         $ApiVersion = '2026-09-01'
         if (-not $WhatIfPreference) {
-            if (-not $Credential) {
-                $ApplicationId = Read-Host 'Service principal application/client ID'
-                if ([string]::IsNullOrWhiteSpace($ApplicationId)) {
-                    throw 'A service principal application/client ID is required.'
+            if ($AuthenticationMode -eq 'ServicePrincipal') {
+                if (-not $Credential) {
+                    $ApplicationId = Read-Host 'Service principal application/client ID'
+                    if ([string]::IsNullOrWhiteSpace($ApplicationId)) {
+                        throw 'A service principal application/client ID is required.'
+                    }
+
+                    $ClientSecret = Read-Host 'Service principal client secret' -AsSecureString
+                    if ($ClientSecret.Length -eq 0) {
+                        throw 'A service principal client secret is required.'
+                    }
+
+                    $Credential = [PSCredential]::new($ApplicationId.Trim(), $ClientSecret)
                 }
 
-                $ClientSecret = Read-Host 'Service principal client secret' -AsSecureString
-                if ($ClientSecret.Length -eq 0) {
-                    throw 'A service principal client secret is required.'
+                $Context = (Connect-AzAccount -ServicePrincipal -Tenant $TenantId `
+                    -Subscription $SubscriptionId -Credential $Credential `
+                    -Environment $AzureEnvironment -Scope Process).Context
+            }
+            else {
+                if ($Credential) {
+                    throw 'Credential cannot be used with User authentication.'
                 }
-
-                $Credential = [PSCredential]::new($ApplicationId.Trim(), $ClientSecret)
+                $Context = (Connect-AzAccount -Tenant $TenantId `
+                    -Subscription $SubscriptionId -Environment $AzureEnvironment `
+                    -Scope Process).Context
             }
 
-            $Context = (Connect-AzAccount -ServicePrincipal -Tenant $TenantId `
-                -Subscription $SubscriptionId -Credential $Credential `
-                -Environment $AzureEnvironment -Scope Process).Context
             if (-not $Context -or $Context.Tenant.Id -ne $TenantId -or
                 $Context.Subscription.Id -ne $SubscriptionId -or
                 $Context.Environment.Name -ne $AzureEnvironment) {
@@ -203,6 +223,9 @@ try {
                         throw "License lookup failed (HTTP $($LicenseResponse.StatusCode)): $($LicenseResponse.Content)"
                     }
                     $License = $LicenseResponse.Content | ConvertFrom-Json
+                    if ($License.properties.licenseType -ne 'ESU') {
+                        throw "License '$MachineName-ESU2016' is not an ESU license."
+                    }
                     if ($License.properties.licenseDetails.target -ne 'Windows Server 2016') {
                         throw "License '$MachineName-ESU2016' does not target Windows Server 2016."
                     }
@@ -219,8 +242,20 @@ try {
 
                     $LinkProperties = [ordered]@{}
                     $LinkLocation = $Machine.location
+                    $LinkHeaders = @{}
                     if ($ExistingProfileResponse.StatusCode -eq 200) {
                         $ExistingProfile = $ExistingProfileResponse.Content | ConvertFrom-Json
+                        $ExistingAssignedLicense =
+                            $ExistingProfile.properties.esuProfile.assignedLicense
+                        if ($ExistingAssignedLicense -and
+                            $ExistingAssignedLicense -ne $LicenseResourceId) {
+                            throw "Arc machine '$MachineName' is already linked to '$ExistingAssignedLicense', not '$LicenseResourceId'."
+                        }
+                        $ProfileEtag = $ExistingProfileResponse.Headers['ETag']
+                        if (-not $ProfileEtag) {
+                            throw "License profile for '$MachineName' did not return an ETag; its assignment was not changed."
+                        }
+                        $LinkHeaders['If-Match'] = $ProfileEtag
                         if ($ExistingProfile.location) {
                             $LinkLocation = $ExistingProfile.location
                         }
@@ -228,6 +263,9 @@ try {
                             foreach ($Property in $ExistingProfile.properties.PSObject.Properties) {
                                 $LinkProperties[$Property.Name] = $Property.Value
                             }
+                        }
+                        else {
+                            $LinkHeaders['If-None-Match'] = '*'
                         }
                     }
 
@@ -250,8 +288,36 @@ try {
                         properties = $LinkProperties
                     }
                     $BodyJson = $LinkBody | ConvertTo-Json -Depth 4
-                    Invoke-WebRequest -Uri $LinkLicenseUrl -Method Put -Body $BodyJson `
-                        -Authentication Bearer -Token $AccessToken.Token -ContentType 'application/json'
+                    $LinkResponse = Invoke-WebRequest -Uri $LinkLicenseUrl -Method Put `
+                        -Body $BodyJson -Authentication Bearer -Token $AccessToken.Token `
+                        -ContentType 'application/json' -Headers $LinkHeaders `
+                        -SkipHttpErrorCheck
+                    if ($LinkResponse.StatusCode -eq 412) {
+                        throw "The license profile for '$MachineName' changed during processing. Review the current assignment and retry."
+                    }
+                    if ($LinkResponse.StatusCode -notin @(200, 201, 202)) {
+                        throw "License profile update failed (HTTP $($LinkResponse.StatusCode)): $($LinkResponse.Content)"
+                    }
+
+                    $LinkVerified = $false
+                    $Deadline = [DateTime]::UtcNow.AddMinutes(5)
+                    do {
+                        Start-Sleep -Seconds 10
+                        $ProfileResponse = Invoke-WebRequest -Uri $LinkLicenseUrl -Method Get `
+                            -Authentication Bearer -Token $AccessToken.Token `
+                            -SkipHttpErrorCheck
+                        if ($ProfileResponse.StatusCode -eq 200) {
+                            $Profile = $ProfileResponse.Content | ConvertFrom-Json
+                            $LinkVerified =
+                                $Profile.properties.esuProfile.assignedLicense -eq $LicenseResourceId
+                        }
+                        elseif ($ProfileResponse.StatusCode -ne 404) {
+                            throw "License profile verification failed (HTTP $($ProfileResponse.StatusCode)): $($ProfileResponse.Content)"
+                        }
+                    } while (-not $LinkVerified -and [DateTime]::UtcNow -lt $Deadline)
+                    if (-not $LinkVerified) {
+                        throw "License profile did not confirm assignment '$LicenseResourceId' within five minutes. The license remains activated."
+                    }
                     Write-Host "Activated and linked '$MachineName-ESU2016' to '$MachineName'." -ForegroundColor Green
                 }
                 catch {
