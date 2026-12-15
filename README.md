@@ -163,14 +163,19 @@ role assignment at the required scope.
 
 ## Prepare the machine list
 
-Copy the sanitized example and replace its values with one Azure Arc machine
+Choose any filename and location for your server list. Copy the sanitized
+example to your chosen path, then replace its values with one Azure Arc machine
 resource name per line:
 
 ```powershell
-Copy-Item .\2016machines.example.txt .\2016machines.txt
+Copy-Item .\2016machines.example.txt '<path-to-server-list.txt>'
 ```
 
-The file is ignored by Git. For example:
+Both the creation and activation scripts prompt for this path when
+`-MachineListPath` is omitted. Enter an absolute or relative path to an existing
+file. Blank input is rejected; no default filename is assumed.
+
+For example, the file can contain:
 
 ```text
 server2016-01
@@ -182,9 +187,10 @@ host names from another inventory system.
 
 ## Create deactivated licenses
 
-Run a preview first. Omit `-LicenseEdition`, `-LicenseCoreType`, and `-Processors`
-to be prompted for:
+Run a preview first. Omit `-MachineListPath`, `-LicenseEdition`,
+`-LicenseCoreType`, and `-Processors` to be prompted for:
 
+* Path to the server-list text file (required; no default)
 * ESU license edition: `Standard` (default) or `Datacenter`
 * License core type: `Virtual` (default) or `Physical`
 * Licensed core count per license: defaults to 8 virtual cores or 16 physical cores
@@ -200,11 +206,10 @@ core types, or licensed core counts.
   -TenantId '<tenant-id>' `
   -ResourceGroup '<resource-group>' `
   -Region '<azure-region>' `
-  -MachineListPath '.\2016machines.txt' `
   -WhatIf
 ```
 
-For noninteractive license selection, supply all three parameters.
+To skip these prompts, supply the file path and all three license parameters.
 `-LicenseCoreType` also accepts `vCore` and `pCore` for existing automation:
 
 ```powershell
@@ -214,7 +219,7 @@ For noninteractive license selection, supply all three parameters.
   -TenantId '<tenant-id>' `
   -ResourceGroup '<resource-group>' `
   -Region '<azure-region>' `
-  -MachineListPath '.\2016machines.txt' `
+  -MachineListPath '<path-to-server-list.txt>' `
   -LicenseEdition 'Standard' `
   -LicenseCoreType 'Virtual' `
   -Processors 8 `
@@ -232,7 +237,7 @@ creating the deactivated license.
 
 ## Activate and link licenses
 
-Preview with user authentication:
+Preview with user authentication using the same server list as creation:
 
 ```powershell
 .\esu_activate_and_link_2016.ps1 `
@@ -240,7 +245,7 @@ Preview with user authentication:
   -SubscriptionId '<subscription-id>' `
   -TenantId '<tenant-id>' `
   -ResourceGroup '<resource-group>' `
-  -MachineListPath '.\2016machines.txt' `
+  -MachineListPath '<path-to-server-list.txt>' `
   -WhatIf
 ```
 
@@ -283,7 +288,8 @@ its license profile.
 * Context validation requires the tenant, subscription, and Azure environment
   to match the values supplied to the script.
 * Access tokens and client secrets are not written to disk by the scripts.
-* Keep `2016machines.txt` private. It is excluded by `.gitignore`.
+* Keep server lists private. Store them outside the repository or add their
+  paths to [`.gitignore`](.gitignore). Only `2016machines.txt` is ignored by default.
 * Review Azure Activity Log and Cost Management after activation as part of your
   production change process.
 

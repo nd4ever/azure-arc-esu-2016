@@ -27,7 +27,7 @@
     prompts for it and defaults to AzureCloud.
 .PARAMETER MachineListPath
     Text file with one Windows Server 2016 Arc resource name per line. When
-    omitted, the script prompts for the path.
+    omitted, the script prompts for the path. No default filename is assumed.
 .PARAMETER Credential
     Optional ServicePrincipal credential: application ID as username and client
     secret as the secure password. When omitted in ServicePrincipal mode, the
@@ -82,15 +82,12 @@ $ErrorActionPreference = 'Stop'
 
 #region Main Execution
 try {
-        $DefaultMachineListPath = Join-Path $PSScriptRoot '2016machines.txt'
         if ([string]::IsNullOrWhiteSpace($MachineListPath)) {
-            $PromptedPath = Read-Host "Arc server list file [$DefaultMachineListPath]"
-            $MachineListPath = if ([string]::IsNullOrWhiteSpace($PromptedPath)) {
-                $DefaultMachineListPath
+            $PromptedPath = Read-Host 'Path to Arc server list text file'
+            if ([string]::IsNullOrWhiteSpace($PromptedPath)) {
+                throw 'An Arc server list file path is required.'
             }
-            else {
-                $PromptedPath.Trim()
-            }
+            $MachineListPath = $PromptedPath.Trim()
         }
         if (-not (Test-Path -LiteralPath $MachineListPath -PathType Leaf)) {
             throw "Arc server list file not found: '$MachineListPath'."
