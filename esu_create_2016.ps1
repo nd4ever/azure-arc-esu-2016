@@ -9,6 +9,8 @@
     Create deactivated Windows Server 2016 ESU licenses for Azure Arc servers.
 .DESCRIPTION
     Creates one <machine-name>-ESU2016 license per machine listed in the input file.
+    When omitted, license edition, core type, and core count are prompted once
+    per run. The selections apply to every license in the input file.
     Existing licenses are not overwritten. No Azure calls are made with -WhatIf.
 .PARAMETER SubscriptionId
     Subscription containing the Arc machines and ESU licenses.
@@ -32,10 +34,15 @@
     omitted, the script prompts for the path.
 .PARAMETER LicenseEdition
     Standard or Datacenter. Virtual-core licenses must use Standard.
+    When omitted, the script prompts once and defaults to Standard.
 .PARAMETER LicenseCoreType
-    vCore for virtual machines or pCore for physical-core licensing.
+    Virtual for virtual machines or Physical for physical-core licensing.
+    Also accepts vCore or pCore. When omitted, the script prompts once and
+    defaults to Virtual.
 .PARAMETER Processors
-    Licensed core count per machine: at least 8 virtual or 16 physical cores.
+    Licensed core count per license: at least 8 virtual or 16 physical cores.
+    When omitted, the script prompts once and defaults to the minimum for the
+    selected core type.
 .PARAMETER Credential
     Optional ServicePrincipal credential: application ID as username and client
     secret as the secure password. When omitted in ServicePrincipal mode, the
@@ -166,7 +173,7 @@ try {
         }
 
         if ([string]::IsNullOrWhiteSpace($LicenseEdition)) {
-            $PromptedEdition = Read-Host 'License edition (Standard or Datacenter) [Standard]'
+            $PromptedEdition = Read-Host 'ESU license edition (Standard or Datacenter) [Standard]'
             $LicenseEdition = if ([string]::IsNullOrWhiteSpace($PromptedEdition)) {
                 'Standard'
             }
@@ -179,21 +186,25 @@ try {
         }
 
         if ([string]::IsNullOrWhiteSpace($LicenseCoreType)) {
-            $PromptedCoreType = Read-Host 'License core type (vCore or pCore) [vCore]'
+            $PromptedCoreType = Read-Host 'License core type (Virtual or Physical) [Virtual]'
             $LicenseCoreType = if ([string]::IsNullOrWhiteSpace($PromptedCoreType)) {
-                'vCore'
+                'Virtual'
             }
             else {
                 $PromptedCoreType.Trim()
             }
         }
-        if ($LicenseCoreType -notin @('vCore', 'pCore')) {
-            throw "License core type '$LicenseCoreType' must be vCore or pCore."
+        $LicenseCoreType = switch ($LicenseCoreType) {
+            { $_ -in @('Virtual', 'vCore') } { 'vCore' }
+            { $_ -in @('Physical', 'pCore') } { 'pCore' }
+            default {
+                throw "License core type '$LicenseCoreType' must be Virtual (vCore) or Physical (pCore)."
+            }
         }
 
         if ($Processors -eq 0) {
             $DefaultProcessors = if ($LicenseCoreType -eq 'pCore') { 16 } else { 8 }
-            $PromptedProcessors = Read-Host "Licensed core count [$DefaultProcessors]"
+            $PromptedProcessors = Read-Host "Licensed core count per license [$DefaultProcessors]"
             $Processors = if ([string]::IsNullOrWhiteSpace($PromptedProcessors)) {
                 $DefaultProcessors
             }

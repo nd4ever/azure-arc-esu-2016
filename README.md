@@ -1,7 +1,7 @@
 ---
 title: Azure Arc Windows Server 2016 ESU Automation
 description: Automate Windows Server 2016 Extended Security Update licenses for Azure Arc-enabled servers with interactive user or service principal authentication
-ms.date: 2026-12-09
+ms.date: 2026-12-15
 ms.topic: how-to
 keywords:
   - azure arc
@@ -182,7 +182,30 @@ host names from another inventory system.
 
 ## Create deactivated licenses
 
-Run a preview first:
+Run a preview first. Omit `-LicenseEdition`, `-LicenseCoreType`, and `-Processors`
+to be prompted for:
+
+* ESU license edition: `Standard` (default) or `Datacenter`
+* License core type: `Virtual` (default) or `Physical`
+* Licensed core count per license: defaults to 8 virtual cores or 16 physical cores
+
+The script prompts once per run. Your selections apply to every license in
+the machine list. Run separate batches when servers need different editions,
+core types, or licensed core counts.
+
+```powershell
+.\esu_create_2016.ps1 `
+  -AuthenticationMode User `
+  -SubscriptionId '<subscription-id>' `
+  -TenantId '<tenant-id>' `
+  -ResourceGroup '<resource-group>' `
+  -Region '<azure-region>' `
+  -MachineListPath '.\2016machines.txt' `
+  -WhatIf
+```
+
+For noninteractive license selection, supply all three parameters.
+`-LicenseCoreType` also accepts `vCore` and `pCore` for existing automation:
 
 ```powershell
 .\esu_create_2016.ps1 `
@@ -193,14 +216,15 @@ Run a preview first:
   -Region '<azure-region>' `
   -MachineListPath '.\2016machines.txt' `
   -LicenseEdition 'Standard' `
-  -LicenseCoreType 'vCore' `
+  -LicenseCoreType 'Virtual' `
   -Processors 8 `
   -WhatIf
 ```
 
 Use `Datacenter` only when the selected licensing model permits it.
-Virtual-core licenses must use `Standard`. Physical-core licenses require at
-least 16 processors.
+Virtual-core licenses must use `Standard` and require at least 8 cores.
+Physical-core licenses require at least 16 cores. Core counts cannot exceed
+10000 per license.
 
 After reviewing the preview, remove `-WhatIf`. The script validates that each
 machine exists, runs Windows Server 2016, and is in the selected region before
