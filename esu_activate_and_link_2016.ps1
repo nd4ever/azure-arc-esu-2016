@@ -10,15 +10,17 @@
 .DESCRIPTION
     Activates each <machine-name>-ESU2016 license and assigns it to its matching
     Arc machine. Validates the machine OS, license target, and region before
-    activation. No Azure calls are made with -WhatIf.
+    activation. Existing license profiles receive a partial update; missing
+    profiles are created. No Azure calls are made with -WhatIf.
 .PARAMETER SubscriptionId
     Subscription containing the Arc machines and ESU licenses.
 .PARAMETER TenantId
     Microsoft Entra tenant containing the identity. When omitted, the script
     prompts for the tenant ID.
 .PARAMETER AuthenticationMode
-    Use ServicePrincipal or interactive User authentication. Defaults to
-    ServicePrincipal.
+    Use ServicePrincipal or User authentication. When omitted on a real run,
+    prompts with ServicePrincipal as the default choice. User reuses a matching
+    current Azure PowerShell user session, or starts interactive sign-in.
 .PARAMETER ResourceGroup
     Resource group containing the Arc machines and ESU licenses. When omitted,
     the script prompts for it.
@@ -35,7 +37,7 @@
 .EXAMPLE
     .\esu_activate_and_link_2016.ps1 -SubscriptionId '<subscription-id>' -WhatIf
 .EXAMPLE
-    .\esu_activate_and_link_2016.ps1 -SubscriptionId '<subscription-id>'
+    .\esu_activate_and_link_2016.ps1 -SubscriptionId '<subscription-id>' -AuthenticationMode ServicePrincipal
 .EXAMPLE
     .\esu_activate_and_link_2016.ps1 -SubscriptionId '<subscription-id>' -AuthenticationMode User
 .NOTES
@@ -49,6 +51,8 @@
     Activation authorizes paid ESU coverage; billing begins January 13, 2027.
     If linking fails after activation, the license remains activated. Retry
     linking promptly, or deactivate the license to avoid unwanted billing.
+    Assignment checks and final verification are not atomic concurrency
+    control. Avoid concurrent assignment changes on the same machine.
     https://learn.microsoft.com/azure/azure-arc/servers/api-extended-security-updates?pivots=windows-server-2016
     https://learn.microsoft.com/azure/azure-arc/servers/prepare-extended-security-updates?pivots=windows-server-2016
 #>
@@ -63,7 +67,7 @@ param(
 
     [Parameter(Mandatory = $false)]
     [ValidateSet('ServicePrincipal', 'User')]
-    [string]$AuthenticationMode = 'ServicePrincipal',
+    [string]$AuthenticationMode,
 
     [Parameter(Mandatory = $false)]
     [string]$ResourceGroup,
@@ -79,6 +83,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+
+Import-Module (Join-Path $PSScriptRoot 'EsuAuthentication.psm1') -Force
 
 #region Main Execution
 try {
@@ -139,44 +145,10 @@ try {
 
         $ApiVersion = '2026-09-01'
         if (-not $WhatIfPreference) {
-            if ($AuthenticationMode -eq 'ServicePrincipal') {
-                if (-not $Credential) {
-                    $ApplicationId = Read-Host 'Service principal application/client ID'
-                    if ([string]::IsNullOrWhiteSpace($ApplicationId)) {
-                        throw 'A service principal application/client ID is required.'
-                    }
-
-                    $ClientSecret = Read-Host 'Service principal client secret' -AsSecureString
-                    if ($ClientSecret.Length -eq 0) {
-                        throw 'A service principal client secret is required.'
-                    }
-
-                    $Credential = [PSCredential]::new($ApplicationId.Trim(), $ClientSecret)
-                }
-
-                $Context = (Connect-AzAccount -ServicePrincipal -Tenant $TenantId `
-                    -Subscription $SubscriptionId -Credential $Credential `
-                    -Environment $AzureEnvironment -Scope Process).Context
-            }
-            else {
-                if ($Credential) {
-                    throw 'Credential cannot be used with User authentication.'
-                }
-                $Context = (Connect-AzAccount -Tenant $TenantId `
-                    -Subscription $SubscriptionId -Environment $AzureEnvironment `
-                    -Scope Process).Context
-            }
-
-            if (-not $Context -or $Context.Tenant.Id -ne $TenantId -or
-                $Context.Subscription.Id -ne $SubscriptionId -or
-                $Context.Environment.Name -ne $AzureEnvironment) {
-                throw "Unable to establish the required Az context for tenant '$TenantId', subscription '$SubscriptionId', and environment '$AzureEnvironment'."
-            }
-            $AccessToken = Get-AzAccessToken -TenantId $TenantId `
-                -ResourceUrl $AzEnvironment.ResourceManagerUrl -AsSecureString -DefaultProfile $Context
-            if ($AccessToken.TenantId -ne $TenantId) {
-                throw 'The access token tenant does not match the required authentication tenant.'
-            }
+            $AccessToken = Get-EsuAccessToken -SubscriptionId $SubscriptionId `
+                -TenantId $TenantId -AuthenticationMode $AuthenticationMode `
+                -AzureEnvironment $AzureEnvironment -ResourceUrl $AzEnvironment.ResourceManagerUrl `
+                -Credential $Credential
         }
 
         $FailureCount = 0
@@ -237,9 +209,7 @@ try {
                         throw "License profile lookup failed (HTTP $($ExistingProfileResponse.StatusCode)): $($ExistingProfileResponse.Content)"
                     }
 
-                    $LinkProperties = [ordered]@{}
-                    $LinkLocation = $Machine.location
-                    $LinkHeaders = @{}
+                    $LinkMethod = 'Put'
                     if ($ExistingProfileResponse.StatusCode -eq 200) {
                         $ExistingProfile = $ExistingProfileResponse.Content | ConvertFrom-Json
                         $ExistingAssignedLicense =
@@ -248,22 +218,7 @@ try {
                             $ExistingAssignedLicense -ne $LicenseResourceId) {
                             throw "Arc machine '$MachineName' is already linked to '$ExistingAssignedLicense', not '$LicenseResourceId'."
                         }
-                        $ProfileEtag = $ExistingProfileResponse.Headers['ETag']
-                        if (-not $ProfileEtag) {
-                            throw "License profile for '$MachineName' did not return an ETag; its assignment was not changed."
-                        }
-                        $LinkHeaders['If-Match'] = $ProfileEtag
-                        if ($ExistingProfile.location) {
-                            $LinkLocation = $ExistingProfile.location
-                        }
-                        if ($ExistingProfile.properties) {
-                            foreach ($Property in $ExistingProfile.properties.PSObject.Properties) {
-                                $LinkProperties[$Property.Name] = $Property.Value
-                            }
-                        }
-                        else {
-                            $LinkHeaders['If-None-Match'] = '*'
-                        }
+                        $LinkMethod = 'Patch'
                     }
 
                     $UpdateBody = @{
@@ -277,21 +232,21 @@ try {
                     Invoke-WebRequest -Uri $LicenseUrl -Method Patch -Body $BodyJson `
                         -Authentication Bearer -Token $AccessToken.Token -ContentType 'application/json'
 
-                    $LinkProperties['esuProfile'] = @{
-                        assignedLicense = $LicenseResourceId
-                    }
                     $LinkBody = @{
-                        location = $LinkLocation
-                        properties = $LinkProperties
+                        properties = @{
+                            esuProfile = @{
+                                assignedLicense = $LicenseResourceId
+                            }
+                        }
+                    }
+                    if ($LinkMethod -eq 'Put') {
+                        $LinkBody['location'] = $Machine.location
                     }
                     $BodyJson = $LinkBody | ConvertTo-Json -Depth 4
-                    $LinkResponse = Invoke-WebRequest -Uri $LinkLicenseUrl -Method Put `
+                    $LinkResponse = Invoke-WebRequest -Uri $LinkLicenseUrl -Method $LinkMethod `
                         -Body $BodyJson -Authentication Bearer -Token $AccessToken.Token `
-                        -ContentType 'application/json' -Headers $LinkHeaders `
+                        -ContentType 'application/json' `
                         -SkipHttpErrorCheck
-                    if ($LinkResponse.StatusCode -eq 412) {
-                        throw "The license profile for '$MachineName' changed during processing. Review the current assignment and retry."
-                    }
                     if ($LinkResponse.StatusCode -notin @(200, 201, 202)) {
                         throw "License profile update failed (HTTP $($LinkResponse.StatusCode)): $($LinkResponse.Content)"
                     }

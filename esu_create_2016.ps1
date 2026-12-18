@@ -18,8 +18,9 @@
     Microsoft Entra tenant containing the identity. When omitted, the script
     prompts for the tenant ID.
 .PARAMETER AuthenticationMode
-    Use ServicePrincipal or interactive User authentication. Defaults to
-    ServicePrincipal.
+    Use ServicePrincipal or User authentication. When omitted on a real run,
+    prompts with ServicePrincipal as the default choice. User reuses a matching
+    current Azure PowerShell user session, or starts interactive sign-in.
 .PARAMETER ResourceGroup
     Resource group containing the Arc machines and ESU licenses. When omitted,
     the script prompts for it.
@@ -50,7 +51,7 @@
 .EXAMPLE
     .\esu_create_2016.ps1 -SubscriptionId '<subscription-id>' -WhatIf
 .EXAMPLE
-    .\esu_create_2016.ps1 -SubscriptionId '<subscription-id>'
+    .\esu_create_2016.ps1 -SubscriptionId '<subscription-id>' -AuthenticationMode ServicePrincipal
 .EXAMPLE
     .\esu_create_2016.ps1 -SubscriptionId '<subscription-id>' -AuthenticationMode User
 .NOTES
@@ -75,7 +76,7 @@ param(
 
     [Parameter(Mandatory = $false)]
     [ValidateSet('ServicePrincipal', 'User')]
-    [string]$AuthenticationMode = 'ServicePrincipal',
+    [string]$AuthenticationMode,
 
     [Parameter(Mandatory = $false)]
     [string]$ResourceGroup,
@@ -103,6 +104,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+
+Import-Module (Join-Path $PSScriptRoot 'EsuAuthentication.psm1') -Force
 
 #region Main Execution
 try {
@@ -225,44 +228,10 @@ try {
 
         $ApiVersion = '2026-09-01'
         if (-not $WhatIfPreference) {
-            if ($AuthenticationMode -eq 'ServicePrincipal') {
-                if (-not $Credential) {
-                    $ApplicationId = Read-Host 'Service principal application/client ID'
-                    if ([string]::IsNullOrWhiteSpace($ApplicationId)) {
-                        throw 'A service principal application/client ID is required.'
-                    }
-
-                    $ClientSecret = Read-Host 'Service principal client secret' -AsSecureString
-                    if ($ClientSecret.Length -eq 0) {
-                        throw 'A service principal client secret is required.'
-                    }
-
-                    $Credential = [PSCredential]::new($ApplicationId.Trim(), $ClientSecret)
-                }
-
-                $Context = (Connect-AzAccount -ServicePrincipal -Tenant $TenantId `
-                    -Subscription $SubscriptionId -Credential $Credential `
-                    -Environment $AzureEnvironment -Scope Process).Context
-            }
-            else {
-                if ($Credential) {
-                    throw 'Credential cannot be used with User authentication.'
-                }
-                $Context = (Connect-AzAccount -Tenant $TenantId `
-                    -Subscription $SubscriptionId -Environment $AzureEnvironment `
-                    -Scope Process).Context
-            }
-
-            if (-not $Context -or $Context.Tenant.Id -ne $TenantId -or
-                $Context.Subscription.Id -ne $SubscriptionId -or
-                $Context.Environment.Name -ne $AzureEnvironment) {
-                throw "Unable to establish the required Az context for tenant '$TenantId', subscription '$SubscriptionId', and environment '$AzureEnvironment'."
-            }
-            $AccessToken = Get-AzAccessToken -TenantId $TenantId `
-                -ResourceUrl $AzEnvironment.ResourceManagerUrl -AsSecureString -DefaultProfile $Context
-            if ($AccessToken.TenantId -ne $TenantId) {
-                throw 'The access token tenant does not match the required authentication tenant.'
-            }
+            $AccessToken = Get-EsuAccessToken -SubscriptionId $SubscriptionId `
+                -TenantId $TenantId -AuthenticationMode $AuthenticationMode `
+                -AzureEnvironment $AzureEnvironment -ResourceUrl $AzEnvironment.ResourceManagerUrl `
+                -Credential $Credential
         }
 
         foreach ($MachineName in $MachineNames) {

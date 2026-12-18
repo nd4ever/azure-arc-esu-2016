@@ -1,7 +1,7 @@
 ---
 title: Azure Arc Windows Server 2016 ESU Automation
-description: Automate Windows Server 2016 Extended Security Update licenses for Azure Arc-enabled servers with interactive user or service principal authentication
-ms.date: 2026-12-15
+description: Automate Windows Server 2016 Extended Security Update licenses for Azure Arc-enabled servers with signed-in user or service principal authentication
+ms.date: 2026-12-18
 ms.topic: how-to
 keywords:
   - azure arc
@@ -15,8 +15,9 @@ keywords:
 
 These PowerShell scripts create, activate, assign, and delete Windows Server
 2016 Extended Security Update (ESU) licenses for Azure Arc-enabled servers.
-They use Azure Resource Manager directly and support either an interactive
-Microsoft Entra user sign-in or a service principal.
+They use Azure Resource Manager directly and support an existing Azure
+PowerShell user session, interactive Microsoft Entra user sign-in, or a
+service principal.
 
 > [!WARNING]
 > Activating an ESU license authorizes paid ESU coverage. Review the target
@@ -35,6 +36,9 @@ Microsoft Entra user sign-in or a service principal.
 
 The scripts use the Azure Resource Manager API version `2026-09-01` and do not
 contain tenant, subscription, resource group, machine, or credential values.
+
+Keep the shared [EsuAuthentication.psm1](EsuAuthentication.psm1) module alongside
+the three scripts when copying them to another location.
 
 ## Prerequisites
 
@@ -67,6 +71,11 @@ machines and ESU licenses, or at a narrower scope where supported.
 The included
 [`azure-arc-esu-2016-role.json`](azure-arc-esu-2016-role.json) defines the union
 of these runtime permissions.
+
+Both authentication modes use the same runtime permissions. Updating an
+existing license profile with `PATCH` requires
+`Microsoft.HybridCompute/machines/licenseProfiles/write`, just as creating one
+with `PUT` does. The ETag fix does not require a broader role or data actions.
 
 ### Assign the example custom role
 
@@ -103,7 +112,9 @@ machines.
 
 ## Choose an authentication mode
 
-All three scripts accept:
+On a real run, all three scripts prompt you to choose `ServicePrincipal` or
+`User` when `-AuthenticationMode` is omitted. Press Enter to select
+`ServicePrincipal`. To skip the mode prompt, supply either:
 
 ```powershell
 -AuthenticationMode ServicePrincipal
@@ -115,13 +126,32 @@ or:
 -AuthenticationMode User
 ```
 
-`ServicePrincipal` is the default for backward compatibility.
+Unattended runs must pass `-AuthenticationMode ServicePrincipal` explicitly
+and supply `-Credential` to avoid authentication prompts. `-WhatIf` does not
+prompt for an authentication mode or credentials and does not sign in.
 
-### Interactive user sign-in
+### Logged-on user or interactive sign-in
 
-Use `User` for an attended run. The script calls `Connect-AzAccount`, opens the
-normal Microsoft Entra sign-in flow, and validates that the resulting tenant,
-subscription, and Azure environment match the requested context.
+Use `User` to reuse your current Azure PowerShell sign-in. The script checks
+`Get-AzContext` and reuses it only when its account type is `User` and its tenant,
+subscription, and Azure environment match the requested values.
+
+If no matching current user context exists, the script calls `Connect-AzAccount`
+with the requested tenant, subscription, and environment to open the normal
+Microsoft Entra sign-in flow. A service principal context is never reused in
+`User` mode.
+
+You can establish your user session first in the same PowerShell process:
+
+```powershell
+Connect-AzAccount `
+  -Tenant '<tenant-id>' `
+  -Subscription '<subscription-id>' `
+  -Environment AzureCloud `
+  -Scope Process
+```
+
+Then run any of the three scripts with `-AuthenticationMode User`:
 
 ```powershell
 .\esu_create_2016.ps1 `
@@ -132,9 +162,11 @@ subscription, and Azure environment match the requested context.
   -Region '<azure-region>'
 ```
 
-The signed-in user must hold the runtime permissions listed above. Conditional
-Access, multifactor authentication, and Privileged Identity Management
-requirements apply to this mode.
+This uses your Azure PowerShell session, not an Azure CLI `az login` session.
+A Windows logon alone does not guarantee an Azure sign-in. The signed-in user
+must hold the runtime permissions listed above. Conditional Access, multifactor
+authentication, and Privileged Identity Management requirements apply to this
+mode.
 
 ### Service principal sign-in
 
@@ -184,6 +216,27 @@ server2016-02
 
 Machine names must match the Arc machine resource names, not display labels or
 host names from another inventory system.
+
+## Test safely with one server
+
+1. Prepare a private machine-list file containing exactly one test server.
+1. Preview [license creation](#create-deactivated-licenses) with `-WhatIf`.
+   Check the subscription, resource group, region, machine name, and licensing
+   inputs.
+1. Remove `-WhatIf` to test real Azure authentication and permissions and create
+   the deactivated license. Confirm the license exists before continuing.
+1. Preview [activation and linking](#activate-and-link-licenses), then remove
+   `-WhatIf` only when you have authorized paid ESU coverage.
+1. Confirm the license is activated and the machine's license profile references
+   the expected `<machine-name>-ESU2016` license.
+1. Expand the machine list only after the single-server workflow succeeds.
+
+> [!NOTE]
+> A successful `-WhatIf` run does not test sign-in, Azure RBAC, or live API
+> responses. The Pester tests in [tests](tests) mock authentication and HTTP
+> requests; they cover both sign-in modes, ETag-free profile updates, assignment
+> conflicts, and post-update verification without changing Azure resources.
+> Live validation is still required.
 
 ## Create deactivated licenses
 
@@ -254,10 +307,23 @@ After review, remove `-WhatIf`. The script:
 * Confirms the Arc machine is running Windows Server 2016
 * Confirms the license target is Windows Server 2016
 * Confirms the machine and license use the same Azure region
-* Refuses to replace an existing assignment to a different license
+* Refuses to replace a different license assignment found by the initial lookup
 * Activates the matching license
 * Updates the machine license profile
 * Polls for up to five minutes and verifies the final assignment
+
+For an existing profile, the script uses the documented
+[PATCH operation](https://learn.microsoft.com/rest/api/hybridcompute/license-profiles/update?view=rest-hybridcompute-2026-09-01)
+to update only the ESU assignment, leaving unrelated profile settings and tags
+untouched. A missing profile is created with `PUT` and the machine's region.
+The [license-profile GET API](https://learn.microsoft.com/rest/api/hybridcompute/license-profiles/get?view=rest-hybridcompute-2026-09-01)
+does not guarantee an `ETag` header, so the script does not require one.
+
+> [!IMPORTANT]
+> The initial assignment check and post-update verification are not atomic
+> concurrency control. Run activation/linking for each machine one operation
+> at a time, and avoid concurrent assignment changes in the portal or other
+> automation.
 
 If linking fails after activation, the license remains activated. Resolve the
 link promptly or deactivate the license to avoid unintended charges.
@@ -279,6 +345,30 @@ Remove the machine assignment first. Then preview deletion:
 Remove `-WhatIf` to perform the deletion. The script validates that the resource
 is a Windows Server 2016 ESU license. It does not delete the Arc machine or
 its license profile.
+
+## Troubleshooting
+
+### Existing license profile did not return an ETag
+
+Earlier revisions of the activation/linking script could stop with:
+
+```text
+License profile for '<machine-name>' did not return an ETag; its assignment was not changed.
+```
+
+This message comes from a local script check, not an Azure activation rejection.
+The license-profile API does not guarantee an ETag, so requiring that header can
+reject an otherwise successful profile lookup.
+
+Use the current [activation/linking script](esu_activate_and_link_2016.ps1)
+alongside [EsuAuthentication.psm1](EsuAuthentication.psm1). Existing profiles are
+updated with `PATCH` without requiring an ETag. Changing authentication modes
+or granting broader Azure permissions does not resolve the old local check.
+
+For the machine that reported this exact error, that attempt stopped before
+both the activation and linking writes. It does not establish whether an
+earlier run already activated the license. Review the current license state
+and assignment before retrying, and avoid concurrent assignment changes.
 
 ## Authentication and safety notes
 
